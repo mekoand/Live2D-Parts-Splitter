@@ -10,12 +10,13 @@ A local Web GUI tool and prompt guide powered by the Gemini API (`gemini-4-neon`
 
 - **Project Management (New / Save / Load / ZIP)**
   - Save and switch between full projects (source illustration, generated part PNGs, layer order, blend modes, transforms, prompts, and crop boxes) in the local `projects/` directory (`Ctrl+S` quick-save supported)
-  - Project manager modal with source thumbnails, resolution, generation progress, and last-updated timestamps, plus portable `.l2dproj.zip` export/import
+  - Project manager modal with source thumbnails, resolution, generation progress, and last-updated timestamps, plus portable `.l2dproj.zip` export/import with reference images
 - **A-Pose Conversion**
   - Converts posed character illustrations into a clean front-facing Live2D rigging A-pose while preserving art style, expression, and outfit details (includes automatic backup & restore of the original pose, plus prompt copy)
-- **AI Auto-Planning (`gemini-4-neon`) & Universal 59-Layer Preset**
+- **AI Auto-Planning (`gemini-4-neon`), Universal 59-Layer Preset & Plan JSON Import**
   - Automatically designs a 40–70 layer high-articulation Live2D plan (front/back splits, fine eye/mouth/hair separation including eyelid creases, lower lashes, split pupil/iris, upper/lower lips & teeth, tongue, top crown/parting hair, Add-blend hair highlights, ahoge, split L/R articulated arms, legs, boots, chest/waist, Multiply cast shadows, and X-rotation wrap-around parts)
   - Also includes a one-click 59-layer universal high-articulation preset, manual layer creation and deletion, [drag-and-drop layer reordering](#reorder-layers), and a bangs-removed reference back-hair generator to prevent front bangs bleed
+  - Supports API-free **[Copy Planner Prompt & Import Plan JSON](#import-plan-json-from-external-ai--agents-no-api-required)** so external AI chats or coding agents can generate the layer plan directly
 - **High-Res Smart Generation (`gemini-nano-banana-3`)**
   - Set the **API generation size** (Auto / 1K / 2K / 4K / 8K) independently from the **PSD output size** (Original / 2K / 4K / 8K). Each layer can override the API size. Auto goes up to 4K
   - Normal layers generated with Nano Banana 3 use transparent PNGs. Turn off **Transparent PNG** (透過PNG) to switch to chroma key
@@ -29,10 +30,13 @@ A local Web GUI tool and prompt guide powered by the Gemini API (`gemini-4-neon`
 - **Recursive Sub-Part Splitting**
   - Split any already-generated part into 2–5 finer sub-parts via AI suggestion or custom names (the original parent layer is hidden and preserved non-destructively)
   - [Split and auto-generate](#split-and-generate-sub-parts-in-parallel) generates the newly created sub-parts in parallel
+- **[Live2D Modeling References](#generate-head-and-expression-references)**
+  - Generate eight head directions and twelve face expressions, with an orbit GIF preview and download for head angles
+  - Export PNG sheets and ZIPs of individual images. References that match the current settings are included as hidden layers at the top of the PSD
 - **Manual Workflow Support**
   - Copy ready-to-use prompts for Google AI Studio and drag-and-drop manually generated PNGs into any layer (with automatic chroma-key / white-bg shadow / black-bg highlight transparency conversion)
 - **Fast Preview & PSD Export**
-  - Five preview tabs (Original vs. Composite, Composite Only, Selected Layer with auto-zoom toggle, 1:1 Zoom Crops, and Per-Part Crop) plus a 50%–300% zoom slider
+  - Preview tabs for the original, composite, selected layer, crops, and references, plus a 50%–300% zoom slider
   - Per-layer opacity, X/Y offset, and scale adjustments (applied to both preview and PSD), with one-click `.psd` export compatible with Photoshop, CLIP STUDIO PAINT, and Live2D Cubism
 
 ## Quick Start (Windows)
@@ -46,7 +50,7 @@ A local Web GUI tool and prompt guide powered by the Gemini API (`gemini-4-neon`
 2. Your browser opens automatically at `http://127.0.0.1:8765` (customizable via the `PORT` environment variable)
 3. Enter your Gemini API key in the top bar. The page keeps the key until it closes or reloads. Leave the field blank to use the `GEMINI_API_KEY` environment variable instead.
 
-Project ZIPs contain the source illustration, part images, and layer settings. The app validates the archive and its images before replacing the current project. The ZIP limit is 512 MiB compressed and 1 GiB uncompressed.
+Project ZIPs contain the source illustration, part images, head and expression reference PNGs, and layer settings. The app validates the archive and its images before replacing the current project. The ZIP limit is 512 MiB compressed and 1 GiB uncompressed.
 
 ### Batch generate missing parts
 
@@ -79,9 +83,41 @@ The **Per-Part Crop** checkbox (パーツ別クロップ) is on by default. Turn
 
 Click **Stop** (停止) to stop new requests and let requests already sent finish. To create the layers without generating images, click **Create layers only** (レイヤーだけ作成).
 
-### Preview exported `.psd` / `.l2dproj.zip` in the browser
+### Generate head and expression references
 
-Exported `.psd` files (PackBits RLE + Japanese `luni` layer names) and `.l2dproj.zip` archives can be dropped straight into [LivLiv Player](https://github.com/livliv-dev/player)'s [browser importer](https://livliv-dev.github.io/player/example/import.html) (`@livliv-dev/player/import`, Apache-2.0 WebGL2) to animate immediately with blinking, lip sync, and webcam face tracking without Cubism.
+1. Open **8-Direction Head Reference** (8方向参照 (頭部)) and set the X and Y angles and the framing relative to the head crop. Batch generation sends the four cardinal views in parallel first, followed by the four diagonals. Each diagonal uses the front image and its matching horizontal and vertical views when they are available. You can also regenerate individual directions.
+2. Open **Face Expression Reference** (表情参照 (顔アップ)) to generate five vowel shapes, closed mouth, closed eyes, joy, sadness, anger, surprise, and a half-lidded expression. Batch generation sends up to four missing expressions at a time.
+3. Download a PNG sheet or a ZIP with the individual PNGs from either tab. Use **Orbit GIF Preview** (回転GIFプレビュー) on the head tab to toggle guides and save the GIF.
+
+Changing the angles or framing excludes mismatched images from the grid and from PSD, sheet, and GIF output. Returning to the earlier settings shows the previous images again until they are regenerated. Project ZIPs carry the reference images with the project.
+
+### Import plan JSON from external AI / agents (No API required)
+
+Instead of calling the Gemini API for planning, you can let an external AI agent or web chat AI design the layer plan JSON and import it directly into the studio.
+Applying a plan replaces the layer configuration in the active project.
+
+#### Option 1: Instructing a local AI coding agent (Claude Code / Codex / Gemini CLI, etc.)
+With the repository open, give the agent a prompt like:
+
+```text
+Inspect gui_project/source.png and create a high-articulation Live2D parts separation plan JSON following PLANNER_PROMPT in gui_server.py (layers_front_to_back, recommended_crops, chroma_key_hex).
+
+Save the JSON as plan.json (or if the local server is running at http://127.0.0.1:8765, POST it directly to /api/import_plan_json as {"plan": ...}).
+```
+
+- Once `plan.json` is saved, click **Import Plan JSON** (設計JSON読込) → **Select .json file** → **Apply** in the left panel.
+- If the local server is running, the agent can also `POST http://127.0.0.1:8765/api/import_plan_json` directly to apply the plan automatically.
+
+#### Option 2: Using a web chat AI (Gemini / Claude / ChatGPT in browser)
+1. Click **Copy Planner Prompt** (設計プロンプトコピー) in the left panel to copy the latest `PLANNER_PROMPT`.
+2. Attach your character illustration in the web chat, paste the prompt, and generate the JSON.
+3. Copy the output JSON, open **Import Plan JSON** (設計JSON読込), paste it (markdown ` ```json ... ``` ` code fences are stripped automatically), and click **Apply** — crops are validated, bottom-clamped, and rebuilt automatically.
+
+### Preview an exported PSD in the browser
+
+Drop a layered PSD into the [LivLiv Player browser importer](https://livliv-dev.github.io/player/example/import.html) to preview it without Cubism. A 2K PSD of about 30 MiB loaded successfully and responded to the nod and Test Talk controls. The importer reduced this example from 111 to 80 layers. Check **Import Report** for the resulting layer count.
+
+Large exports can reach the importer's limits. The tested 8K PSD (about 482 MiB) exceeded the file-size limit, and the tested project ZIP (about 940 MiB) exceeded the expanded-size limit. Start with a 2K PSD for browser previews.
 
 ## File Structure
 - `gui_server.py` — Local HTTP server, Gemini REST API integration, project management, and crop engine

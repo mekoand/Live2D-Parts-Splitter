@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import numpy as np
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw
 from PIL.PngImagePlugin import PngInfo
 
 from psd_exporter import (
@@ -153,6 +153,481 @@ STRICT PRESERVATION RULES:
    - Full body centered from head to toe with comfortable margin inside the canvas (do not crop the hat, wings, hands, or shoes).
 5. CLEAN CHROMA KEY: Place the character on a 100% flat solid pure {bg_hex} background with NO shadows, NO floor, NO gradients, and NO extra objects.
 """
+
+REF8_DIRECTIONS = [
+    ("ul", "左上", -1,  1, "turned {ax} degrees toward the VIEWER'S LEFT and tilted {ay} degrees UPWARD (looking up-left, slightly showing underside of chin)"),
+    ("u",  "上",    0,  1, "facing straight forward horizontally (0 degrees yaw) and tilted {ay} degrees UPWARD (chin raised, looking upward, slightly showing underside of chin)"),
+    ("ur", "右上",  1,  1, "turned {ax} degrees toward the VIEWER'S RIGHT and tilted {ay} degrees UPWARD (looking up-right, slightly showing underside of chin)"),
+    ("l",  "左",   -1,  0, "turned {ax} degrees toward the VIEWER'S LEFT and level vertically (0 degrees pitch, 3/4 view facing viewer's left)"),
+    ("r",  "右",    1,  0, "turned {ax} degrees toward the VIEWER'S RIGHT and level vertically (0 degrees pitch, 3/4 view facing viewer's right)"),
+    ("dl", "左下", -1, -1, "turned {ax} degrees toward the VIEWER'S LEFT and tilted {ay} degrees DOWNWARD (looking down-left, showing slightly more top of head/crown)"),
+    ("d",  "下",    0, -1, "facing straight forward horizontally (0 degrees yaw) and tilted {ay} degrees DOWNWARD (chin tucked down, looking downward, showing slightly more top of head/crown)"),
+    ("dr", "右下",  1, -1, "turned {ax} degrees toward the VIEWER'S RIGHT and tilted {ay} degrees DOWNWARD (looking down-right, showing slightly more top of head/crown)"),
+]
+REF8_DIR_MAP = {d[0]: d for d in REF8_DIRECTIONS}
+
+REF8_DIAGONAL_PARENTS = {
+    "ul": ("l", "u"),
+    "ur": ("r", "u"),
+    "dl": ("l", "d"),
+    "dr": ("r", "d"),
+}
+
+def build_ref8_anatomy_cues(sx: int, sy: int, ax: int, ay: int) -> str:
+    cues = []
+    if sx != 0:
+        strength = "DRAMATIC, DEEP" if ax >= 45 else ("STRONG, PRONOUNCED" if ax >= 35 else ("CLEAR, UNMISTAKABLE" if ax >= 25 else "GENTLE"))
+        side_to = "VIEWER'S LEFT" if sx < 0 else "VIEWER'S RIGHT"
+        side_far = "VIEWER'S LEFT" if sx < 0 else "VIEWER'S RIGHT"
+        side_near = "VIEWER'S RIGHT" if sx < 0 else "VIEWER'S LEFT"
+        cues.append(
+            f"- YAW ({strength} {ax}° three-quarter profile turn toward {side_to}): "
+            f"Visibly and boldly rotate the ENTIRE HEAD — INCLUDING ALL HAIR AND ANY HEAD ACCESSORIES PRESENT — {ax}° toward the {side_to}:\n"
+            f"  * Face: the nose shifts far toward the {side_far} face edge, the {side_far} eye and cheek narrow strongly near the outer contour, "
+            f"the {side_near} cheek becomes broad, the {side_near} ear becomes clearly exposed, and the {side_far} ear disappears behind the head.\n"
+            f"  * Hair & Headwear 3D Parallax (CRITICAL — DO NOT LEAVE OUTER HAIR FROZEN!): "
+            f"shift the hair parting, front bangs, crown volume, and any existing hair accessories/headwear decisively toward the {side_to} with the head; "
+            f"rotate all {side_near} hair mass (side hair, back hair, or any side hair bundles/roots if present) CLEARLY FORWARD AND INWARD TOWARD THE CENTER OF THE FRAME "
+            f"(shifting toward the {side_to} direction so the outer {side_near} hair silhouette pulls noticeably inward away from the frame edge and shows its side-profile volume closer to the camera — do NOT leave it pinned to the outer edge); "
+            f"rotate all {side_far} hair mass BACKWARD so it recedes partially behind the cranium and appears narrower in 3D perspective."
+        )
+    if sy > 0:
+        strength = "DRAMATIC, PRONOUNCED" if ay >= 30 else ("STRONG" if ay >= 20 else "CLEAR")
+        cues.append(
+            f"- PITCH UP ({strength} {ay}° upward tilt): "
+            f"Boldly tilt the chin UPWARD so the character looks clearly up; prominently reveal the underside of the chin and jawline above the neck, "
+            f"shift the eyes, eyebrows, nose, and mouth substantially HIGHER on the face, compress the visible forehead/crown height, "
+            f"and tilt the top of the head, hair parting, and any headwear/upper hair roots clearly BACKWARD in 3D perspective."
+        )
+    elif sy < 0:
+        strength = "DRAMATIC, PRONOUNCED" if ay >= 30 else ("STRONG" if ay >= 20 else "CLEAR")
+        cues.append(
+            f"- PITCH DOWN ({strength} {ay}° downward tilt): "
+            f"Boldly tuck the chin DOWNWARD toward the collarbone/neckline; prominently show MUCH MORE of the top crown of the head, hair parting, "
+            f"and any top headwear tilted FORWARD/DOWNWARD into view, shift the eyes, nose, and mouth substantially LOWER toward the chin, "
+            f"and raise the rear/side hair roots higher with the downward-tilted cranium."
+        )
+    return "\n".join(cues)
+
+
+TEMPLATE_HEAD_8DIR = """Redraw this anime character's HEAD in a NEW 3D ROTATED POSE for a Live2D Cubism modeling angle reference sheet (do NOT copy the front-facing head!).
+
+TARGET HEAD ROTATION (Angle X = {ax_signed:+d}°, Angle Y = {ay_signed:+d}°):
+{anatomy_cues}
+
+IMPORTANT RULES:
+1. SUBSTANTIAL 3D HEAD ROTATION: You MUST visibly redraw the entire head, face contour, eyes, nose, mouth, ears, all hair, and any existing head accessories at the requested {ax_signed:+d}° / {ay_signed:+d}° 3D angle. A barely-changed front face or frozen outer hair is WRONG.
+2. AXIS DISCIPLINE: {axis_lock_rule}
+3. FIXED CAMERA & SHOULDERS: Keep the camera fixed at the same framing and keep the shoulders, collarbones, and neckline/collar facing forward — rotate ONLY the head and upper neck around the neck pivot.
+4. CHARACTER CONSISTENCY: Preserve the exact same anime art style, eye color, expression, hairstyle, and existing outfit/accessory design (do NOT add or remove any items).
+5. CLEAN BACKGROUND: Flat solid pure {bg_hex} background with no text or grid lines.
+"""
+
+TEMPLATE_HEAD_8DIR_DIAGONAL = """Synthesize a CLEAR, UNMISTAKABLE diagonal 3D head pose (Angle X = {ax_signed:+d}°, Angle Y = {ay_signed:+d}°) combining the 3 attached reference images:
+- Image 1: Neutral front view (X 0°, Y 0°).
+- Image 2: Pure horizontal turn (X {ax_signed:+d}°, Y 0°) — match its horizontal 3/4 yaw, nose/eye horizontal shift, cheek/ear foreshortening, and hair 3D parallax.
+- Image 3: Pure vertical tilt (X 0°, Y {ay_signed:+d}°) — match its vertical pitch, chin/crown perspective, and vertical eye/mouth placement.
+
+REQUIRED 3D ANATOMY:
+{anatomy_cues}
+
+RULES:
+1. CLEAR DIAGONAL SYNTHESIS: Combine Image 2's X-axis yaw with Image 3's Y-axis pitch decisively (no sideways head roll). Do NOT output a neutral front face or frozen outer hair!
+2. FIXED CAMERA & SHOULDERS: Keep the camera framing, shoulders, collarbones, and neckline/collar facing forward like Image 1 — rotate ONLY the head and upper neck.
+3. CHARACTER CONSISTENCY: Preserve the exact same anime art style, expression, hairstyle, and existing outfit/accessories (do NOT add or remove any items).
+4. CLEAN BACKGROUND: Flat solid pure {bg_hex} background with no text or grid lines.
+"""
+
+
+def get_ref8_dir():
+    d = os.path.join(PROJ_DIR, "ref_8dir")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+REFERENCE_SETTINGS_TAG = "Live2D reference settings"
+REFERENCE_WORKSPACE = uuid4().hex
+
+
+def change_reference_workspace(st=None):
+    global REFERENCE_WORKSPACE
+    REFERENCE_WORKSPACE = uuid4().hex
+    if st is not None:
+        st["reference_source_id"] = REFERENCE_WORKSPACE
+
+
+def reference_settings(st, family, key):
+    settings = [st.get("reference_source_id", ""), st["width"], st["height"], st["chroma_key_hex"]]
+    crops = st["recommended_crops"]
+    if family == "ref_8dir":
+        settings.extend((crops.get("head_crop"), st.get("ref8_crop_scale", 0.72)))
+        if key != "center":
+            _, _, sx, sy, _ = REF8_DIR_MAP[key]
+            settings.extend((sx * st.get("ref8_angle_x", 45), sy * st.get("ref8_angle_y", 30)))
+    else:
+        settings.extend((crops.get("face_zoom"), st.get("ref_expr_crop_scale", 1.0)))
+    return json.dumps(settings, separators=(",", ":"))
+
+
+def active_reference_path(st, family, key):
+    path = Path(PROJ_DIR) / family / f"{key}.png"
+    if not st.get("source_exists") or not path.is_file():
+        return None
+    try:
+        with Image.open(path, formats=["PNG"]) as image:
+            saved_settings = image.info.get(REFERENCE_SETTINGS_TAG)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    if saved_settings is None:
+        saved_settings = st.get("legacy_reference_settings", {}).get(f"{family}/{key}")
+    return path if saved_settings == reference_settings(st, family, key) else None
+
+
+def write_reference_image(image, path, settings):
+    metadata = PngInfo()
+    metadata.add_text(REFERENCE_SETTINGS_TAG, settings)
+    path = Path(path)
+    with tempfile.TemporaryDirectory(prefix=".reference-", dir=path.parent) as scratch:
+        pending = Path(scratch) / path.name
+        image.save(pending, format="PNG", pnginfo=metadata)
+        pending.replace(path)
+
+
+def default_reference_settings(st):
+    # Older projects have images without saved generation settings. Capture the project's
+    # existing settings before the first edit so those images are still usable at that setup.
+    return {
+        f"{family}/{key}": reference_settings(st, family, key)
+        for family, keys in REFERENCE_KEYS.items()
+        for key in keys
+        if key != "center" and (Path(PROJ_DIR) / family / f"{key}.png").is_file()
+    }
+
+
+class ReferenceContextChanged(RuntimeError):
+    pass
+
+
+def check_reference_workspace(revision):
+    if revision != REFERENCE_WORKSPACE:
+        raise ReferenceContextChanged("作業中のプロジェクトまたは元画像が切り替わりました")
+
+
+def save_generated_reference(image, path, family, key, settings, revision):
+    with PROJECT_LOCK:
+        check_reference_workspace(revision)
+        if reference_settings(load_state(), family, key) != settings:
+            raise ReferenceContextChanged("参照設定が変わりました。現在の設定で生成し直してください")
+        write_reference_image(image, path, settings)
+
+
+def compute_ref8_box(st, w: int, h: int, src: Image.Image = None):
+    """首下〜肩の頭部アップ1:1領域 (x0, y0, size) をターゲットキャンバス (w, h) 上で算出する"""
+    crop_scale = max(0.45, min(1.0, float(st.get("ref8_crop_scale", 0.72))))
+    head_crop = (st.get("recommended_crops") or {}).get("head_crop")
+    if head_crop:
+        hx0, hy0, hsize = compute_crop_box(head_crop, w, h)
+        cx = hx0 + hsize / 2.0
+        size = max(128, int(round(hsize * crop_scale)))
+        x0 = max(0, min(w - size, int(round(cx - size / 2.0)))) if size <= w else int(round((w - size) / 2.0))
+        y0 = max(0, min(h - size, hy0)) if size <= h else int(round((h - size) / 2.0))
+        return (x0, y0, size)
+    if src is not None:
+        bx0, by0, bx1, by1 = get_source_alpha_bbox(src)
+        sw, sh = src.size
+        sx_r, sy_r = w / max(1, sw), h / max(1, sh)
+        bx0, by0, bx1, by1 = bx0 * sx_r, by0 * sy_r, bx1 * sx_r, by1 * sy_r
+    else:
+        bx0, by0, bx1, by1 = 0, 0, w, h
+    bh = max(1.0, by1 - by0)
+    cx = (bx0 + bx1) / 2.0
+    top_y = max(0, int(round(by0 - bh * 0.01)))
+    bot_y = min(h, int(round(by0 + bh * (0.36 * crop_scale))))
+    size = max(128, bot_y - top_y)
+    x0 = max(0, min(w - size, int(round(cx - size / 2.0)))) if size <= w else int(round((w - size) / 2.0))
+    y0 = max(0, min(h - size, top_y)) if size <= h else int(round((h - size) / 2.0))
+    return (x0, y0, size)
+
+
+def build_head_decollete_ref(st):
+    """首下・肩が少し見える程度の頭部アップ1:1参照画像を生成し ref_8dir/center.png として保存する"""
+    src_path = os.path.join(PROJ_DIR, "source.png")
+    if not os.path.isfile(src_path):
+        raise InvalidProject("先にイラストをアップロードしてください")
+    bg_hex = st.get("chroma_key_hex", "#00FF00")
+    bg_rgb = hex_to_rgb(bg_hex)
+    with Image.open(src_path) as src_im:
+        src = src_im.convert("RGBA")
+    w, h = src.size
+    x0, y0, size = compute_ref8_box(st, w, h, src=src)
+
+    # Build transparent center.png and chroma-key RGB reference
+    center_rgba = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    center_rgba.paste(src, (-x0, -y0))
+    ref8_dir = get_ref8_dir()
+    write_reference_image(center_rgba, Path(ref8_dir) / "center.png", reference_settings(st, "ref_8dir", "center"))
+
+    bg = Image.new("RGBA", (size, size), (*bg_rgb, 255))
+    ref_rgb = Image.alpha_composite(bg, center_rgba).convert("RGB")
+    return ref_rgb, bg_hex
+
+
+def iter_ref8_psd_layers(st, tw: int, th: int, ref8_snapshot_dir: Path, ref8_box):
+    """生成済みの8方向頭部参照画像をPSD最上位の非表示レイヤーとして生成する"""
+    if not ref8_snapshot_dir.is_dir():
+        return
+    ax = int(st.get("ref8_angle_x", 45))
+    ay = int(st.get("ref8_angle_y", 30))
+    rx0, ry0, rsize = ref8_box
+    for key, jp_label, sx, sy, _ in reversed(REF8_DIRECTIONS):
+        fp = ref8_snapshot_dir / f"{key}.png"
+        if not fp.is_file():
+            continue
+        with Image.open(fp) as im:
+            resized = im.convert("RGBA").resize((rsize, rsize), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        canvas.paste(resized, (rx0, ry0))
+        ax_s = sx * ax
+        ay_s = sy * ay
+        layer_name = f"参照_頭部_{jp_label}_X{ax_s:+d}_Y{ay_s:+d}"
+        yield {
+            "name": layer_name,
+            "rgba": np.array(canvas),
+            "blend_mode": "normal",
+            "opacity": 255,
+            "visible": False,
+        }
+
+
+def build_ref8_sheet(st, angle_x=45, angle_y=30, cell_size=512):
+    """3x3 の Live2D 頭部8方向参照シートPNGを合成して保存する"""
+    ref8_dir = get_ref8_dir()
+    if not active_reference_path(st, "ref_8dir", "center"):
+        build_head_decollete_ref(st)
+
+    grid_order = [
+        ("ul", f"UL  X-{angle_x} / Y+{angle_y}"),
+        ("u",  f"UP  X0 / Y+{angle_y}"),
+        ("ur", f"UR  X+{angle_x} / Y+{angle_y}"),
+        ("l",  f"LEFT  X-{angle_x} / Y0"),
+        ("center", "CENTER  X0 / Y0 (REF)"),
+        ("r",  f"RIGHT  X+{angle_x} / Y0"),
+        ("dl", f"DL  X-{angle_x} / Y-{angle_y}"),
+        ("d",  f"DOWN  X0 / Y-{angle_y}"),
+        ("dr", f"DR  X+{angle_x} / Y-{angle_y}"),
+    ]
+    pad = 8
+    label_h = 26
+    total_w = cell_size * 3 + pad * 4
+    total_h = (cell_size + label_h) * 3 + pad * 4
+    sheet = Image.new("RGBA", (total_w, total_h), (24, 28, 38, 255))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (key, label) in enumerate(grid_order):
+        r, c = divmod(idx, 3)
+        ox = pad + c * (cell_size + pad)
+        oy = pad + r * (cell_size + label_h + pad)
+        border_col = (124, 108, 255, 255) if key == "center" else (55, 63, 84, 255)
+        draw.rectangle([ox - 1, oy - 1, ox + cell_size, oy + cell_size + label_h], fill=(34, 39, 54, 255), outline=border_col, width=2)
+        fpath = active_reference_path(st, "ref_8dir", key)
+        if fpath:
+            with Image.open(fpath) as im:
+                cell_im = im.convert("RGBA").resize((cell_size, cell_size), Image.Resampling.LANCZOS)
+            sheet.alpha_composite(cell_im, (ox, oy))
+        draw.rectangle([ox, oy + cell_size, ox + cell_size, oy + cell_size + label_h], fill=(18, 21, 30, 255))
+        draw.text((ox + 10, oy + cell_size + 7), label, fill=(225, 230, 245, 255))
+
+    sheet_path = os.path.join(ref8_dir, "sheet_3x3.png")
+    sheet.convert("RGB").save(sheet_path, format="PNG")
+    return sheet_path
+
+
+def build_ref8_orbit_gif(st, angle_x=45, angle_y=30, size=512, show_guides=True):
+    """原画(正面)→右→時計回り1周の8方向回転チェック用アニメーションGIFを生成する"""
+    ref8_dir = get_ref8_dir()
+    if not active_reference_path(st, "ref_8dir", "center"):
+        build_head_decollete_ref(st)
+
+    seq = [
+        ("center", "CENTER (ORIG)  X0 / Y0"),
+        ("r",      f"RIGHT          X+{angle_x} / Y0"),
+        ("dr",     f"DOWN-RIGHT     X+{angle_x} / Y-{angle_y}"),
+        ("d",      f"DOWN           X0 / Y-{angle_y}"),
+        ("dl",     f"DOWN-LEFT      X-{angle_x} / Y-{angle_y}"),
+        ("l",      f"LEFT           X-{angle_x} / Y0"),
+        ("ul",     f"UP-LEFT        X-{angle_x} / Y+{angle_y}"),
+        ("u",      f"UP             X0 / Y+{angle_y}"),
+        ("ur",     f"UP-RIGHT       X+{angle_x} / Y+{angle_y}"),
+        ("r",      f"RIGHT          X+{angle_x} / Y0"),
+    ]
+    frames = []
+    for key, label in seq:
+        fp = active_reference_path(st, "ref_8dir", key)
+        if not fp:
+            continue
+        with Image.open(fp) as im:
+            fg = im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        bg = Image.new("RGBA", (size, size), (28, 32, 42, 255))
+        comp = Image.alpha_composite(bg, fg)
+        overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(overlay)
+        if show_guides:
+            dr.line([(size // 2, 0), (size // 2, size)], fill=(80, 220, 255, 80), width=1)
+            dr.line([(0, int(size * 0.52)), (size, int(size * 0.52))], fill=(80, 220, 255, 80), width=1)
+            dr.line([(0, int(size * 0.80)), (size, int(size * 0.80))], fill=(255, 180, 80, 80), width=1)
+        dr.rectangle([10, 10, 240, 34], fill=(15, 18, 26, 205), outline=(124, 108, 255, 220), width=1)
+        dr.text((18, 17), label, fill=(240, 244, 255, 255))
+        frames.append(Image.alpha_composite(comp, overlay).convert("RGB"))
+
+    if not frames:
+        raise InvalidProject("GIFを作成する参照画像がありません")
+    gif_path = os.path.join(ref8_dir, "head_8dir_orbit.gif")
+    frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=420, loop=0)
+    return gif_path
+
+
+REF_EXPRESSIONS = [
+    ("vowel_a",      "母音「あ」",   "MOUTH ONLY — Open 'A' vowel: open the mouth wide in a clean rounded anime 'A' shape showing upper teeth and pink tongue inside. Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED from the reference."),
+    ("vowel_i",      "母音「い」",   "MOUTH ONLY — Wide 'I' vowel: pull the mouth corners slightly wide horizontally in an anime 'I' shape showing clenched upper/lower teeth cleanly. Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED."),
+    ("vowel_u",      "母音「う」",   "MOUTH ONLY — Pursed 'U' vowel: shape the lips into a small, neat, slightly puckered rounded 'U' opening. Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED."),
+    ("vowel_e",      "母音「え」",   "MOUTH ONLY — Medium 'E' vowel: open the mouth moderately wide horizontally in an anime 'E' shape with upper teeth slightly visible and soft inner mouth shadow. Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED."),
+    ("vowel_o",      "母音「お」",   "MOUTH ONLY — Tall oval 'O' vowel: open the mouth in a clean vertically oval rounded 'O' shape with dark inner cavity. Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED."),
+    ("mouth_closed", "口閉じ",       "MOUTH ONLY — Closed mouth: close the mouth cleanly into a single gentle, natural closed lip line (soft slight smile). Keep the eyes, eyebrows, gaze, and head angle completely UNCHANGED."),
+    ("eyes_closed",  "両目閉じ",     "EYES ONLY — Both eyes closed (blink): close BOTH eyes peacefully into clean, smooth downward-curved closed eyelash arcs matching the character's lash style (no sclera/iris visible). Keep the mouth and head angle completely UNCHANGED."),
+    ("happy",        "喜び",         "FULL EXPRESSION — Joyful happy smile: transform both eyes into bright cheerful upturned smiling closed arcs (or sparkling happy smiling eyes with raised lower lids), raise eyebrows cheerfully, add warm rosy blush, and give a bright happy open smile."),
+    ("sad",          "悲しみ",       "FULL EXPRESSION — Sad / troubled: angle inner eyebrows upward in a gentle worried/sad expression, soften and slightly lower upper eyelids with a wistful downcast look, and change the mouth to a small gentle downturned sad curve."),
+    ("angry",        "怒り",         "FULL EXPRESSION — Angry: furrow and angle both eyebrows sharply downward toward the center (strong angry V-brows), narrow the eyes with a sharp fierce glare, and change the mouth into a tense gritted or sharp frowning/shouting angry expression."),
+    ("surprised",    "驚き",         "FULL EXPRESSION — Surprised: widen both eyes noticeably with slightly contracted pupils, raise both eyebrows high, and open the mouth into a small surprised rounded 'O' shape."),
+    ("jitome",       "ジト目",       "FULL EXPRESSION — Deadpan half-lidded 'jitome': lower both upper eyelids into flat, straight horizontal lines covering the upper ~40% of the irises with an unimpressed/cool gaze, flatten both eyebrows horizontally, and close the mouth into a small flat neutral line."),
+]
+REF_EXPR_MAP = {e[0]: e for e in REF_EXPRESSIONS}
+REFERENCE_KEYS = {"ref_8dir": {"center", *REF8_DIR_MAP}, "ref_expr": {"center", *REF_EXPR_MAP}}
+
+TEMPLATE_FACE_EXPR = """Edit this anime character face close-up portrait for a Live2D Cubism facial expression modeling reference sheet.
+
+TARGET EXPRESSION ({jp_label}):
+{expr_desc}
+
+STRICT RULES FOR LIVE2D MODELING REFERENCE:
+1. EXACT HEAD & HAIR LOCK: Keep the EXACT same camera framing, scale, head angle (front view), face contour, ears, neck, hairstyle, any existing head accessories, and lighting as the reference image. Do NOT move, rotate, zoom, or resize the head or hair.
+2. CLEAN EXPRESSION CHANGE: Modify ONLY the facial features required for the target expression (mouth / eyes / eyebrows / blush as specified above) cleanly and naturally in the EXACT same anime art style, lineart weight, and color palette.
+3. CLEAN SOLID BACKGROUND: Keep the exact same flat solid pure {bg_hex} background with no text or grid lines.
+"""
+
+
+def get_ref_expr_dir():
+    d = os.path.join(PROJ_DIR, "ref_expr")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def compute_ref_expr_box(st, w: int, h: int, src: Image.Image = None):
+    """顔アップ1:1領域 (x0, y0, size) をターゲットキャンバス (w, h) 上で算出する"""
+    crop_scale = max(0.6, min(1.5, float(st.get("ref_expr_crop_scale", 1.0))))
+    face_crop = (st.get("recommended_crops") or {}).get("face_zoom")
+    if face_crop:
+        fx0, fy0, fsize = compute_crop_box(face_crop, w, h)
+        cx = fx0 + fsize / 2.0
+        cy = fy0 + fsize / 2.0
+        size = max(128, int(round(fsize * crop_scale)))
+        x0 = max(0, min(w - size, int(round(cx - size / 2.0)))) if size <= w else int(round((w - size) / 2.0))
+        y0 = max(0, min(h - size, int(round(cy - size / 2.0)))) if size <= h else int(round((h - size) / 2.0))
+        return (x0, y0, size)
+    if src is not None:
+        bx0, by0, bx1, by1 = get_source_alpha_bbox(src)
+        sw, sh = src.size
+        sx_r, sy_r = w / max(1, sw), h / max(1, sh)
+        bx0, by0, bx1, by1 = bx0 * sx_r, by0 * sy_r, bx1 * sx_r, by1 * sy_r
+    else:
+        bx0, by0, bx1, by1 = 0, 0, w, h
+    bh = max(1.0, by1 - by0)
+    cx = (bx0 + bx1) / 2.0
+    top_y = max(0, int(round(by0 + bh * 0.03)))
+    bot_y = min(h, int(round(by0 + bh * (0.25 * crop_scale))))
+    size = max(128, bot_y - top_y)
+    x0 = max(0, min(w - size, int(round(cx - size / 2.0)))) if size <= w else int(round((w - size) / 2.0))
+    y0 = max(0, min(h - size, top_y)) if size <= h else int(round((h - size) / 2.0))
+    return (x0, y0, size)
+
+
+def build_face_expr_ref(st):
+    """顔アップ1:1参照画像を生成し ref_expr/center.png として保存する"""
+    src_path = os.path.join(PROJ_DIR, "source.png")
+    if not os.path.isfile(src_path):
+        raise InvalidProject("先にイラストをアップロードしてください")
+    bg_hex = st.get("chroma_key_hex", "#00FF00")
+    bg_rgb = hex_to_rgb(bg_hex)
+    with Image.open(src_path) as src_im:
+        src = src_im.convert("RGBA")
+    w, h = src.size
+    x0, y0, size = compute_ref_expr_box(st, w, h, src=src)
+
+    center_rgba = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    center_rgba.paste(src, (-x0, -y0))
+    ref_dir = get_ref_expr_dir()
+    write_reference_image(center_rgba, Path(ref_dir) / "center.png", reference_settings(st, "ref_expr", "center"))
+
+    bg = Image.new("RGBA", (size, size), (*bg_rgb, 255))
+    ref_rgb = Image.alpha_composite(bg, center_rgba).convert("RGB")
+    return ref_rgb, bg_hex
+
+
+def iter_ref_expr_psd_layers(st, tw: int, th: int, ref_expr_snapshot_dir: Path, ref_expr_box):
+    """生成済みの参考表情画像をPSD最上位の非表示レイヤーとして生成する"""
+    if not ref_expr_snapshot_dir.is_dir():
+        return
+    rx0, ry0, rsize = ref_expr_box
+    for key, jp_label, _ in reversed(REF_EXPRESSIONS):
+        fp = ref_expr_snapshot_dir / f"{key}.png"
+        if not fp.is_file():
+            continue
+        with Image.open(fp) as im:
+            resized = im.convert("RGBA").resize((rsize, rsize), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        canvas.paste(resized, (rx0, ry0))
+        yield {
+            "name": f"参照_表情_{jp_label}",
+            "rgba": np.array(canvas),
+            "blend_mode": "normal",
+            "opacity": 255,
+            "visible": False,
+        }
+
+
+def build_ref_expr_sheet(st, cell_size=440):
+    """4x3 の参考表情一覧シートPNGを合成して保存する"""
+    ref_dir = get_ref_expr_dir()
+    if not active_reference_path(st, "ref_expr", "center"):
+        build_face_expr_ref(st)
+
+    cells = [("center", "REF (NEUTRAL)")] + [(k, k.upper()) for k, _, _ in REF_EXPRESSIONS]
+    cols = 4
+    rows = (len(cells) + cols - 1) // cols
+    pad = 8
+    label_h = 26
+    total_w = cell_size * cols + pad * (cols + 1)
+    total_h = (cell_size + label_h) * rows + pad * (rows + 1)
+    sheet = Image.new("RGBA", (total_w, total_h), (24, 28, 38, 255))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (key, label) in enumerate(cells):
+        r, c = divmod(idx, cols)
+        ox = pad + c * (cell_size + pad)
+        oy = pad + r * (cell_size + label_h + pad)
+        border_col = (124, 108, 255, 255) if key == "center" else (55, 63, 84, 255)
+        draw.rectangle([ox - 1, oy - 1, ox + cell_size, oy + cell_size + label_h], fill=(34, 39, 54, 255), outline=border_col, width=2)
+        fpath = active_reference_path(st, "ref_expr", key)
+        if fpath:
+            with Image.open(fpath) as im:
+                cell_im = im.convert("RGBA").resize((cell_size, cell_size), Image.Resampling.LANCZOS)
+            sheet.alpha_composite(cell_im, (ox, oy))
+        draw.rectangle([ox, oy + cell_size, ox + cell_size, oy + cell_size + label_h], fill=(18, 21, 30, 255))
+        draw.text((ox + 10, oy + cell_size + 7), label, fill=(225, 230, 245, 255))
+
+    sheet_path = os.path.join(ref_dir, "sheet_expr.png")
+    sheet.convert("RGB").save(sheet_path, format="PNG")
+    return sheet_path
+
 
 UNIVERSAL_PRESET_LAYERS = [
     # --- Head Accessories & Front Hair (8) ---
@@ -374,6 +849,7 @@ def default_state():
             "lower_crop": [0.14, 0.50, 0.72],
         },
         "layers": [],
+        "legacy_reference_settings": {},
     }
 
 
@@ -406,7 +882,10 @@ def get_target_canvas_size(st, override_res=None):
 def load_state():
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            st = json.load(f)
+        if "legacy_reference_settings" not in st:
+            st["legacy_reference_settings"] = default_reference_settings(st)
+        return st
     return default_state()
 
 
@@ -441,6 +920,7 @@ def safe_project_dir(pid: str) -> str:
 
 
 def clear_working_project():
+    change_reference_workspace()
     reset_preview_cache()
     for name in os.listdir(PROJ_DIR):
         p = os.path.join(PROJ_DIR, name)
@@ -746,7 +1226,7 @@ MAX_ZIP_SIZE = 512 * 1024**2
 MAX_ZIP_EXPANDED_SIZE = 1024**3
 MAX_PROJECT_PIXELS = 8192**2
 PROJECT_PNGS = {"source.png", "source_orig.png", "source_bg.png", "composite.png"}
-PROJECT_IMAGE_DIRS = {"parts", "raw", "thumbs"}
+PROJECT_IMAGE_DIRS = {"parts", "raw", "thumbs", *REFERENCE_KEYS}
 PROJECT_LOCK = threading.RLock()
 PSD_EXPORT_LOCK = threading.Lock()
 MAX_BATCH_PARALLEL = 70
@@ -824,6 +1304,8 @@ def project_zip_file(path):
             path.startswith("crop_") and path.endswith(".png")
             and path[5:-4] in default_state()["recommended_crops"]
         )
+    if len(parts) == 2 and parts[0] in REFERENCE_KEYS:
+        return parts[1].endswith(".png") and parts[1][:-4] in REFERENCE_KEYS[parts[0]]
     return (
         len(parts) == 2 and parts[0] in PROJECT_IMAGE_DIRS
         and parts[1].endswith(".png") and valid_image_id(parts[1][:-4])
@@ -853,6 +1335,21 @@ def validate_zip_project(staged):
         raise InvalidProject("パーツ別クロップの設定が無効です")
     if "updated_at" in st and not valid_number(st["updated_at"], 0, 253402300799):
         raise InvalidProject("更新日時が無効です")
+    for key, default, low, high in (("ref8_angle_x", 45, 5, 55), ("ref8_angle_y", 30, 5, 40)):
+        value = st.get(key, default)
+        if type(value) is not int or not low <= value <= high or value % 5:
+            raise InvalidProject("参照画像の角度設定が無効です")
+    if (not valid_number(st.get("ref8_crop_scale", 0.72), 0.45, 1.0)
+            or not valid_number(st.get("ref_expr_crop_scale", 1.0), 0.6, 1.5)):
+        raise InvalidProject("参照画像の範囲設定が無効です")
+    source_id = st.get("reference_source_id", "")
+    if not isinstance(source_id, str) or (source_id and not re.fullmatch(r"[0-9a-f]{32}", source_id)):
+        raise InvalidProject("参照画像の元画像設定が無効です")
+    legacy = st["legacy_reference_settings"]
+    legacy_keys = {f"{family}/{key}" for family, keys in REFERENCE_KEYS.items() for key in keys if key != "center"}
+    if not isinstance(legacy, dict) or any(key not in legacy_keys or not isinstance(value, str) or len(value) > 512
+                                          for key, value in legacy.items()):
+        raise InvalidProject("参照画像の設定が無効です")
 
     source_size = None
     for path in staged.rglob("*.png"):
@@ -926,6 +1423,7 @@ def import_project_zip(archive):
             backup.rename(workspace)
             raise
         installed = True
+        change_reference_workspace()
         reset_preview_cache()
         return st
     finally:
@@ -944,6 +1442,15 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
     # Downscale large images to max 1024px for fast planner upload (original resolution untouched)
     plan_img = img.copy()
     plan_img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    gen_cfg = {
+        "temperature": temperature,
+        "responseMimeType": "application/json",
+    }
+    model_id = model.lower()
+    if model_id in ("gemini-4-neon", "gemini-4-hydrogen"):
+        gen_cfg["maxOutputTokens"] = 65536
+    if model_id.startswith(("gemini-3", "gemini-4")):
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
     payload = {
         "contents": [{
             "parts": [
@@ -951,12 +1458,19 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
                 {"inline_data": {"mime_type": "image/png", "data": pil_to_b64_png(plan_img)}},
             ]
         }],
-        "generationConfig": {
-            "temperature": temperature,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }
-    candidate = request_gemini(api_key, model, payload, timeout=180)
+    print(f"[AI PLAN] Calling {model} (image={plan_img.size}) ...", flush=True)
+    try:
+        candidate = request_gemini(api_key, model, payload, timeout=90, attempts=1)
+    except GeminiError as e:
+        if "thinkingConfig" in gen_cfg and str(e).endswith("(HTTP 400)"):
+            gen_cfg.pop("thinkingConfig", None)
+            gen_cfg.pop("maxOutputTokens", None)
+            candidate = request_gemini(api_key, model, payload, timeout=90, attempts=1)
+        else:
+            raise
+    finish_reason = candidate.get("finishReason", "")
     parts = (candidate.get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
     if text.startswith("```"):
@@ -966,7 +1480,9 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
     try:
         parsed = json.loads(text)
     except ValueError:
-        raise GeminiError("Gemini APIから有効な設計データが返されませんでした") from None
+        print(f"[AI PLAN] JSON parse failed (finishReason={finish_reason}, len={len(text)})", flush=True)
+        hint = "（出力上限で途中切れ）" if finish_reason == "MAX_TOKENS" else ""
+        raise GeminiError(f"Gemini APIから有効な設計データが返されませんでした{hint}") from None
     if not isinstance(parsed, dict):
         raise GeminiError("Gemini APIから有効な設計データが返されませんでした")
     return parsed
@@ -1022,6 +1538,7 @@ def request_gemini(api_key, model, payload, timeout, attempts=1):
                 if not candidate:
                     raise GeminiError("Gemini APIから生成候補が返されませんでした")
                 return candidate
+            print(f"[GEMINI ERR] model={model} HTTP {status}", flush=True)
             error = f"Gemini APIリクエストに失敗しました (HTTP {status})"
             if status not in (429, 500, 502, 503, 504):
                 raise GeminiError(error)
@@ -1746,6 +2263,159 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/planner_prompt":
+            self.send_json({"ok": True, "prompt": PLANNER_PROMPT})
+            return
+
+        if path == "/api/ref_8dir/state":
+            st = load_state()
+            if (st.get("source_exists") and os.path.isfile(os.path.join(PROJ_DIR, "source.png"))
+                    and not active_reference_path(st, "ref_8dir", "center")):
+                build_head_decollete_ref(st)
+            self.send_json({
+                "ok": True,
+                "source_exists": bool(st.get("source_exists")),
+                "center_exists": bool(active_reference_path(st, "ref_8dir", "center")),
+                "workspace_revision": REFERENCE_WORKSPACE,
+                "angle_x": int(st.get("ref8_angle_x", 45)),
+                "angle_y": int(st.get("ref8_angle_y", 30)),
+                "crop_scale": int(round(float(st.get("ref8_crop_scale", 0.72)) * 100)),
+                "dirs": {key: bool(active_reference_path(st, "ref_8dir", key)) for key in REF8_DIR_MAP},
+            })
+            return
+
+        if path == "/api/ref_8dir/image":
+            qs = parse_qs(parsed.query)
+            dkey = qs.get("dir", [""])[0]
+            allowed = REFERENCE_KEYS["ref_8dir"] | {"sheet"}
+            if dkey not in allowed:
+                self.send_response(400)
+                self.end_headers()
+                return
+            st = load_state()
+            fpath = (build_ref8_sheet(st, st.get("ref8_angle_x", 45), st.get("ref8_angle_y", 30))
+                     if dkey == "sheet" and st.get("source_exists") else active_reference_path(st, "ref_8dir", dkey))
+            if not fpath:
+                self.send_response(404)
+                self.end_headers()
+                return
+            with open(fpath, "rb") as f:
+                self.send_bytes(f.read(), "image/png")
+            return
+
+        if path == "/api/ref_8dir/export_sheet":
+            st = load_state()
+            if not st.get("source_exists"):
+                self.send_json({"ok": False, "error": "元画像がありません"}, 400)
+                return
+            ax = int(st.get("ref8_angle_x", 45))
+            ay = int(st.get("ref8_angle_y", 30))
+            sheet_path = build_ref8_sheet(st, ax, ay)
+            base_name = sanitize_project_id(st["project_name"]) if st.get("project_name") else "live2d"
+            with open(sheet_path, "rb") as f:
+                self.send_bytes(f.read(), "image/png", filename=f"{base_name}_head_8dir_X{ax}_Y{ay}.png")
+            return
+
+        if path == "/api/ref_8dir/orbit_gif":
+            st = load_state()
+            if not st.get("source_exists"):
+                self.send_json({"ok": False, "error": "元画像がありません"}, 400)
+                return
+            qs = parse_qs(parsed.query)
+            show_guides = qs.get("guides", ["1"])[0] != "0"
+            download = qs.get("download", ["0"])[0] == "1"
+            ax = int(st.get("ref8_angle_x", 45))
+            ay = int(st.get("ref8_angle_y", 30))
+            gif_path = build_ref8_orbit_gif(st, ax, ay, size=512, show_guides=show_guides)
+            base_name = sanitize_project_id(st["project_name"]) if st.get("project_name") else "live2d"
+            fname = f"{base_name}_head_8dir_orbit_X{ax}_Y{ay}.gif" if download else None
+            with open(gif_path, "rb") as f:
+                self.send_bytes(f.read(), "image/gif", filename=fname)
+            return
+
+        if path == "/api/ref_8dir/export_zip":
+            st = load_state()
+            if not st.get("source_exists"):
+                self.send_json({"ok": False, "error": "元画像がありません"}, 400)
+                return
+            ax = int(st.get("ref8_angle_x", 45))
+            ay = int(st.get("ref8_angle_y", 30))
+            sheet_path = build_ref8_sheet(st, ax, ay)
+            buf = BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                if os.path.isfile(sheet_path):
+                    zf.write(sheet_path, "sheet_3x3.png")
+                for key in ["center", *[d[0] for d in REF8_DIRECTIONS]]:
+                    fp = active_reference_path(st, "ref_8dir", key)
+                    if fp:
+                        zf.write(fp, f"{key}.png")
+            base_name = sanitize_project_id(st["project_name"]) if st.get("project_name") else "live2d"
+            self.send_bytes(buf.getvalue(), "application/zip", filename=f"{base_name}_head_8dir_X{ax}_Y{ay}.zip")
+            return
+
+        if path == "/api/ref_expr/state":
+            st = load_state()
+            if (st.get("source_exists") and os.path.isfile(os.path.join(PROJ_DIR, "source.png"))
+                    and not active_reference_path(st, "ref_expr", "center")):
+                build_face_expr_ref(st)
+            self.send_json({
+                "ok": True,
+                "source_exists": bool(st.get("source_exists")),
+                "center_exists": bool(active_reference_path(st, "ref_expr", "center")),
+                "workspace_revision": REFERENCE_WORKSPACE,
+                "crop_scale": int(round(float(st.get("ref_expr_crop_scale", 1.0)) * 100)),
+                "exprs": {key: bool(active_reference_path(st, "ref_expr", key)) for key in REF_EXPR_MAP},
+            })
+            return
+
+        if path == "/api/ref_expr/image":
+            qs = parse_qs(parsed.query)
+            ekey = qs.get("expr", [""])[0]
+            allowed = REFERENCE_KEYS["ref_expr"] | {"sheet"}
+            if ekey not in allowed:
+                self.send_response(400)
+                self.end_headers()
+                return
+            st = load_state()
+            fpath = (build_ref_expr_sheet(st) if ekey == "sheet" and st.get("source_exists")
+                     else active_reference_path(st, "ref_expr", ekey))
+            if not fpath:
+                self.send_response(404)
+                self.end_headers()
+                return
+            with open(fpath, "rb") as f:
+                self.send_bytes(f.read(), "image/png")
+            return
+
+        if path == "/api/ref_expr/export_sheet":
+            st = load_state()
+            if not st.get("source_exists"):
+                self.send_json({"ok": False, "error": "元画像がありません"}, 400)
+                return
+            sheet_path = build_ref_expr_sheet(st)
+            base_name = sanitize_project_id(st["project_name"]) if st.get("project_name") else "live2d"
+            with open(sheet_path, "rb") as f:
+                self.send_bytes(f.read(), "image/png", filename=f"{base_name}_expressions_sheet.png")
+            return
+
+        if path == "/api/ref_expr/export_zip":
+            st = load_state()
+            if not st.get("source_exists"):
+                self.send_json({"ok": False, "error": "元画像がありません"}, 400)
+                return
+            sheet_path = build_ref_expr_sheet(st)
+            buf = BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                if os.path.isfile(sheet_path):
+                    zf.write(sheet_path, "sheet_expr.png")
+                for key in ["center", *[e[0] for e in REF_EXPRESSIONS]]:
+                    fp = active_reference_path(st, "ref_expr", key)
+                    if fp:
+                        zf.write(fp, f"{key}.png")
+            base_name = sanitize_project_id(st["project_name"]) if st.get("project_name") else "live2d"
+            self.send_bytes(buf.getvalue(), "application/zip", filename=f"{base_name}_expressions.zip")
+            return
+
         if path == "/api/project_thumb":
             qs = parse_qs(parsed.query)
             pid = qs.get("id", [""])[0]
@@ -1772,15 +2442,14 @@ class Handler(BaseHTTPRequestHandler):
             safe_name = sanitize_project_id(proj_name)
             buf = BytesIO()
             with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-                if not os.path.isfile(STATE_PATH):
-                    zf.writestr("project.json", json.dumps(st, ensure_ascii=False))
+                zf.writestr("project.json", json.dumps(st, ensure_ascii=False))
                 for root, dirs, files in os.walk(PROJ_DIR):
                     rel_root = os.path.relpath(root, PROJ_DIR)
                     # Skip thumbs cache directory
                     dirs[:] = [d for d in dirs if d != "thumbs"]
                     for fn in files:
                         arcname = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\", "/")
-                        if project_zip_file(arcname):
+                        if arcname != "project.json" and project_zip_file(arcname):
                             zf.write(os.path.join(root, fn), arcname)
             self.send_bytes(buf.getvalue(), "application/zip", filename=f"{safe_name}.l2dproj.zip")
             return
@@ -1882,8 +2551,231 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/export_psd":
             self.handle_export_psd()
             return
+        if path == "/api/ref_8dir/generate":
+            self.handle_ref8_generate()
+            return
+        if path == "/api/ref_expr/generate":
+            self.handle_ref_expr_generate()
+            return
         with PROJECT_LOCK:
             self.handle_post(path)
+
+    def handle_ref_expr_generate(self):
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                raise InvalidProject("リクエスト形式が無効です")
+            api_key = body.get("api_key") or os.environ.get("GEMINI_API_KEY", "")
+            image_model = body.get("image_model") or "gemini-nano-banana-3"
+            ekey = (body.get("expr") or "").strip()
+            if ekey not in REF_EXPR_MAP:
+                raise InvalidProject("無効な表情指定です")
+            if not api_key:
+                raise InvalidProject("Gemini APIキーを入力してください")
+
+            with PROJECT_LOCK:
+                if CURRENT_BATCH and CURRENT_BATCH.running:
+                    self.send_json({"ok": False, "error": "一括生成が終了してから操作してください"}, 409)
+                    return
+                revision = body.get("workspace_revision", REFERENCE_WORKSPACE)
+                check_reference_workspace(revision)
+                st = load_state()
+                if not st.get("source_exists") or not os.path.isfile(os.path.join(PROJ_DIR, "source.png")):
+                    raise InvalidProject("先にイラストをアップロードしてください")
+                if "crop_scale" in body:
+                    requested_scale = max(0.6, min(1.5, float(body["crop_scale"]) / 100.0))
+                    if requested_scale != st.get("ref_expr_crop_scale", 1.0):
+                        raise ReferenceContextChanged("表情参照の範囲設定が変わりました")
+                settings = reference_settings(st, "ref_expr", ekey)
+                api_size = body.get("api_size") or "1K"
+                if api_size not in ("1K", "2K"):
+                    api_size = "1K"
+                ref_rgb, bg_hex = build_face_expr_ref(st)
+                _, jp_label, expr_desc = REF_EXPR_MAP[ekey]
+                prompt = TEMPLATE_FACE_EXPR.format(
+                    jp_label=jp_label,
+                    expr_desc=expr_desc,
+                    bg_hex=bg_hex,
+                )
+                ref_b64 = pil_to_b64_png(ref_rgb)
+                out_path = os.path.join(get_ref_expr_dir(), f"{ekey}.png")
+
+            t0 = time.time()
+            print(f"[REF_EXPR] {ekey} ({jp_label}) model={image_model} size={api_size} ...", flush=True)
+            payload = {
+                "contents": [{
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/png", "data": ref_b64}},
+                    ]
+                }],
+                "generationConfig": {
+                    "temperature": 0.3,
+                    "responseModalities": ["IMAGE"],
+                    "imageConfig": {"aspectRatio": "1:1", "imageSize": api_size},
+                },
+            }
+            candidate = request_gemini(api_key, image_model, payload, timeout=240, attempts=2)
+            gen_rgb = None
+            for p in (candidate.get("content") or {}).get("parts") or []:
+                inline = p.get("inlineData") or p.get("inline_data")
+                if inline and inline.get("data"):
+                    gen_rgb = Image.open(BytesIO(base64.b64decode(inline["data"]))).convert("RGB")
+                    break
+            if gen_rgb is None:
+                raise GeminiError("表情参照の生成画像が返されませんでした")
+            print(f"[REF_EXPR] {ekey} finished in {time.time() - t0:.1f}s", flush=True)
+
+            gen_arr = np.array(gen_rgb)
+            rgba_arr = chroma_key_to_rgba(gen_arr, bg_hex)
+            save_generated_reference(Image.fromarray(rgba_arr, "RGBA"), out_path, "ref_expr", ekey, settings, revision)
+            self.send_json({"ok": True, "expr": ekey})
+        except ReferenceContextChanged as e:
+            self.send_json({"ok": False, "error": str(e)}, 409)
+        except SafetyBlockError as e:
+            self.send_json({"ok": False, "error": str(e)}, 422)
+        except GeminiError as e:
+            self.send_json({"ok": False, "error": str(e)}, 502)
+        except (InvalidProject, ValueError) as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
+        except Exception:
+            self.send_json({"ok": False, "error": "表情参照の生成中にエラーが発生しました"}, 500)
+
+    def handle_ref8_generate(self):
+        try:
+            body = self.read_json_body()
+            if not isinstance(body, dict):
+                raise InvalidProject("リクエスト形式が無効です")
+            api_key = body.get("api_key") or os.environ.get("GEMINI_API_KEY", "")
+            image_model = body.get("image_model") or "gemini-nano-banana-3"
+            dkey = (body.get("dir") or "").strip()
+            if dkey not in REF8_DIR_MAP:
+                raise InvalidProject("無効な方向指定です")
+            if not api_key:
+                raise InvalidProject("Gemini APIキーを入力してください")
+
+            # Acquire PROJECT_LOCK only briefly to read state and prepare reference images
+            with PROJECT_LOCK:
+                if CURRENT_BATCH and CURRENT_BATCH.running:
+                    self.send_json({"ok": False, "error": "一括生成が終了してから操作してください"}, 409)
+                    return
+                revision = body.get("workspace_revision", REFERENCE_WORKSPACE)
+                check_reference_workspace(revision)
+                st = load_state()
+                if not st.get("source_exists") or not os.path.isfile(os.path.join(PROJ_DIR, "source.png")):
+                    raise InvalidProject("先にイラストをアップロードしてください")
+
+                ax, ay = st.get("ref8_angle_x", 45), st.get("ref8_angle_y", 30)
+                if (body.get("angle_x", ax) != ax or body.get("angle_y", ay) != ay
+                        or ("crop_scale" in body and float(body["crop_scale"]) / 100 != st.get("ref8_crop_scale", 0.72))):
+                    raise ReferenceContextChanged("頭部参照の角度または範囲設定が変わりました")
+                settings = reference_settings(st, "ref_8dir", dkey)
+
+                api_size = body.get("api_size") or "1K"
+                if api_size not in ("1K", "2K"):
+                    api_size = "1K"
+
+                ref_rgb, bg_hex = build_head_decollete_ref(st)
+                bg_rgb = hex_to_rgb(bg_hex)
+                _, jp_label, sx, sy, _ = REF8_DIR_MAP[dkey]
+                ax_signed = sx * ax
+                ay_signed = sy * ay
+                anatomy_cues = build_ref8_anatomy_cues(sx, sy, ax, ay)
+
+                ref8_dir = get_ref8_dir()
+                diag_parents = REF8_DIAGONAL_PARENTS.get(dkey)
+                used_xy_refs = False
+                parts_payload = None
+                if diag_parents:
+                    px_path = active_reference_path(st, "ref_8dir", diag_parents[0])
+                    py_path = active_reference_path(st, "ref_8dir", diag_parents[1])
+                    if px_path and py_path:
+                        def load_on_bg(fp):
+                            with Image.open(fp) as im:
+                                rgba = im.convert("RGBA")
+                            bg_im = Image.new("RGBA", rgba.size, (*bg_rgb, 255))
+                            return Image.alpha_composite(bg_im, rgba).convert("RGB")
+                        x_ref = load_on_bg(px_path)
+                        y_ref = load_on_bg(py_path)
+                        prompt = TEMPLATE_HEAD_8DIR_DIAGONAL.format(
+                            anatomy_cues=anatomy_cues,
+                            ax_signed=ax_signed,
+                            ay_signed=ay_signed,
+                            bg_hex=bg_hex,
+                        )
+                        parts_payload = [
+                            {"text": prompt},
+                            {"inline_data": {"mime_type": "image/png", "data": pil_to_b64_png(ref_rgb)}},
+                            {"inline_data": {"mime_type": "image/png", "data": pil_to_b64_png(x_ref)}},
+                            {"inline_data": {"mime_type": "image/png", "data": pil_to_b64_png(y_ref)}},
+                        ]
+                        used_xy_refs = True
+
+                if parts_payload is None:
+                    if sy == 0:
+                        axis_lock_rule = (
+                            "PURE HORIZONTAL YAW ONLY (Pitch = 0°, Roll = 0°): Keep the horizontal eye-line level (do NOT tilt chin up/down or roll head sideways), "
+                            "while rotating the head strongly left/right."
+                        )
+                    elif sx == 0:
+                        axis_lock_rule = (
+                            "PURE VERTICAL PITCH ONLY (Yaw = 0°, Roll = 0°): Keep the face centered symmetrically left-to-right (do NOT turn left/right or roll sideways), "
+                            "while tilting the chin strongly up/down."
+                        )
+                    else:
+                        axis_lock_rule = (
+                            "NO HEAD ROLL (Roll = 0°): Combine horizontal yaw and vertical pitch cleanly without tilting the head sideways."
+                        )
+                    prompt = TEMPLATE_HEAD_8DIR.format(
+                        anatomy_cues=anatomy_cues,
+                        ax_signed=ax_signed,
+                        ay_signed=ay_signed,
+                        axis_lock_rule=axis_lock_rule,
+                        bg_hex=bg_hex,
+                    )
+                    parts_payload = [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/png", "data": pil_to_b64_png(ref_rgb)}},
+                    ]
+                out_path = os.path.join(ref8_dir, f"{dkey}.png")
+
+            # Run Gemini API call OUTSIDE PROJECT_LOCK so 4 directions execute truly in parallel
+            t0 = time.time()
+            mode_tag = "XY-synth(3-ref)" if used_xy_refs else "axis-lock"
+            print(f"[REF8] {dkey} ({jp_label} X{ax_signed:+d} Y{ay_signed:+d}) [{mode_tag}] model={image_model} size={api_size} ...", flush=True)
+            payload = {
+                "contents": [{"parts": parts_payload}],
+                "generationConfig": {
+                    "temperature": 0.5,
+                    "responseModalities": ["IMAGE"],
+                    "imageConfig": {"aspectRatio": "1:1", "imageSize": api_size},
+                },
+            }
+            candidate = request_gemini(api_key, image_model, payload, timeout=240, attempts=2)
+            gen_rgb = None
+            for p in (candidate.get("content") or {}).get("parts") or []:
+                inline = p.get("inlineData") or p.get("inline_data")
+                if inline and inline.get("data"):
+                    gen_rgb = Image.open(BytesIO(base64.b64decode(inline["data"]))).convert("RGB")
+                    break
+            if gen_rgb is None:
+                raise GeminiError("8方向参照の生成画像が返されませんでした")
+            print(f"[REF8] {dkey} finished in {time.time() - t0:.1f}s", flush=True)
+
+            gen_arr = np.array(gen_rgb)
+            rgba_arr = chroma_key_to_rgba(gen_arr, bg_hex)
+            save_generated_reference(Image.fromarray(rgba_arr, "RGBA"), out_path, "ref_8dir", dkey, settings, revision)
+            self.send_json({"ok": True, "dir": dkey, "angle_x": ax, "angle_y": ay, "xy_synth": used_xy_refs})
+        except ReferenceContextChanged as e:
+            self.send_json({"ok": False, "error": str(e)}, 409)
+        except SafetyBlockError as e:
+            self.send_json({"ok": False, "error": str(e)}, 422)
+        except GeminiError as e:
+            self.send_json({"ok": False, "error": str(e)}, 502)
+        except (InvalidProject, ValueError) as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
+        except Exception:
+            self.send_json({"ok": False, "error": "8方向参照の生成中にエラーが発生しました"}, 500)
 
     def handle_export_psd(self):
         try:
@@ -1920,9 +2812,27 @@ class Handler(BaseHTTPRequestHandler):
                         part = Path(PARTS_OUT_DIR) / f"{layer['id']}.png"
                         if part.is_file():
                             shutil.copyfile(part, snapshot / part.name)
+                    ref8_snap = snapshot / "ref_8dir"
+                    ref8_box = compute_ref8_box(st, tw, th)
+                    for key, *_ in REF8_DIRECTIONS:
+                        rp = active_reference_path(st, "ref_8dir", key)
+                        if rp:
+                            ref8_snap.mkdir(exist_ok=True)
+                            shutil.copyfile(rp, ref8_snap / rp.name)
+                    ref_expr_snap = snapshot / "ref_expr"
+                    ref_expr_box = compute_ref_expr_box(st, tw, th)
+                    for key, *_ in REF_EXPRESSIONS:
+                        ep = active_reference_path(st, "ref_expr", key)
+                        if ep:
+                            ref_expr_snap.mkdir(exist_ok=True)
+                            shutil.copyfile(ep, ref_expr_snap / ep.name)
 
                 output = snapshot / filename
-                write_psd(iter_layer_items_bottom_to_top(st, tw, th, parts_dir=snapshot), tw, th, output)
+                def export_layers_iter():
+                    yield from iter_layer_items_bottom_to_top(st, tw, th, parts_dir=snapshot)
+                    yield from iter_ref8_psd_layers(st, tw, th, ref8_snap, ref8_box)
+                    yield from iter_ref_expr_psd_layers(st, tw, th, ref_expr_snap, ref_expr_box)
+                write_psd(export_layers_iter(), tw, th, output)
                 try:
                     with output.open("rb") as f:
                         self.send_binary_headers(os.fstat(f.fileno()).st_size, "application/octet-stream", filename)
@@ -1991,7 +2901,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "name": st["project_name"], "id": st["project_id"]})
                 return
 
-            body = self.read_json_body()
+            try:
+                body = self.read_json_body()
+            except ValueError:
+                if path != "/api/import_plan_json":
+                    raise
+                raise InvalidProject("リクエストのJSONが無効です") from None
             if path in ("/api/generate_part", "/api/split_part", "/api/clear_part_image", "/api/upload_part_image", "/api/decompose_back_hair"):
                 if not valid_image_id(body.get("id")):
                     raise InvalidProject("レイヤーIDが無効です")
@@ -2116,6 +3031,7 @@ class Handler(BaseHTTPRequestHandler):
                 st["source_exists"] = True
                 st["is_apose"] = False
                 st["width"], st["height"] = img.size
+                change_reference_workspace(st)
                 clear_part_crops(st)
                 if "chroma_key_hex" in body:
                     st["chroma_key_hex"] = body["chroma_key_hex"]
@@ -2175,6 +3091,7 @@ class Handler(BaseHTTPRequestHandler):
 
                 st["width"], st["height"] = tw, th
                 st["is_apose"] = True
+                change_reference_workspace(st)
                 clear_part_crops(st)
                 save_state(st)
                 build_bg_and_crops(st)
@@ -2191,6 +3108,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = load_state()
                 st["width"], st["height"] = orig_img.size
                 st["is_apose"] = False
+                change_reference_workspace(st)
                 clear_part_crops(st)
                 save_state(st)
                 build_bg_and_crops(st)
@@ -2262,6 +3180,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = default_state()
                 st["source_exists"] = True
                 st["width"], st["height"] = src.size
+                change_reference_workspace(st)
 
                 # Preserve our verified front-to-back order if present
                 ordered_names = [
@@ -2337,6 +3256,97 @@ class Handler(BaseHTTPRequestHandler):
                 st["layers"] = layers
                 save_state(st)
                 build_bg_and_crops(st)
+                self.send_json({"ok": True, "count": len(layers)})
+                return
+
+            if path == "/api/import_plan_json":
+                if not isinstance(body, dict):
+                    raise InvalidProject("リクエストのJSONはオブジェクトである必要があります")
+                raw_text = body.get("json_text", "")
+                if isinstance(body.get("plan"), dict):
+                    plan = body["plan"]
+                else:
+                    if not isinstance(raw_text, str) or not raw_text.strip():
+                        raise InvalidProject("設計JSONを貼り付けてください")
+                    text = raw_text.strip()
+                    if text.startswith("```"):
+                        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+                        if text.endswith("```"):
+                            text = text[:-3].strip()
+                    try:
+                        plan = json.loads(text)
+                    except ValueError as e:
+                        raise InvalidProject(f"JSONの構文エラーです: {e}") from None
+                if not isinstance(plan, dict):
+                    raise InvalidProject("JSONのルートはオブジェクト ({...}) である必要があります")
+
+                raw_layers = plan.get("layers_front_to_back")
+                if raw_layers is None:
+                    raw_layers = plan.get("layers")
+                if not isinstance(raw_layers, list) or not 1 <= len(raw_layers) <= 512:
+                    raise InvalidProject("layers_front_to_back（または layers）に1〜512件のレイヤーが必要です")
+                if not all(isinstance(layer, dict) for layer in raw_layers):
+                    raise InvalidProject("各レイヤーはJSONオブジェクトである必要があります")
+
+                st = load_state()
+                src_path = os.path.join(PROJ_DIR, "source.png")
+                src_img = None
+                if os.path.isfile(src_path):
+                    with Image.open(src_path) as source:
+                        src_img = source.convert("RGBA")
+                if "chroma_key_hex" in plan:
+                    chroma = plan["chroma_key_hex"]
+                    if not isinstance(chroma, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", chroma):
+                        raise InvalidProject("背景色が無効です")
+                    st["chroma_key_hex"] = chroma
+                if "recommended_crops" in plan:
+                    validate_crops(plan["recommended_crops"])
+                    crops = dict(plan["recommended_crops"])
+                    if src_img is not None:
+                        crops = ensure_lower_crop_covers_bottom(crops, src_img)
+                    st["recommended_crops"] = crops
+
+                layers = []
+                seen_ids = set()
+                for idx_l, l in enumerate(raw_layers, 1):
+                    raw_id = str(l.get("id") or "").strip()
+                    base_id = re.sub(r"[^\w-]+", "_", raw_id).strip("_-")[:200]
+                    if not valid_image_id(base_id):
+                        base_id = f"{idx_l:03d}_part"
+                    safe_id = base_id
+                    n_dup = 2
+                    while safe_id.casefold() in seen_ids:
+                        suffix = f"_{n_dup}"
+                        safe_id = base_id[:200 - len(suffix)] + suffix
+                        n_dup += 1
+                    seen_ids.add(safe_id.casefold())
+                    visible = l.get("visible", True)
+                    if not isinstance(visible, bool):
+                        raise InvalidProject("レイヤーの表示設定が無効です")
+                    layer = {
+                        "id": safe_id,
+                        "name_jp": str(l.get("name_jp") or safe_id),
+                        "crop_source": str(l.get("crop_source") or "full_body"),
+                        "blend_mode": str(l.get("blend_mode") or "normal"),
+                        "part_task": str(l.get("part_task") or ""),
+                        "inpaint_instruction": str(l.get("inpaint_instruction") or ""),
+                        "visible": visible,
+                        "opacity": l.get("opacity", 255),
+                    }
+                    bbox = l.get("part_bbox")
+                    mode = l.get("part_crop_mode")
+                    if src_img is not None and layer["blend_mode"] == "normal" and mode in ("local", "context") and compute_part_crop_box(bbox, *src_img.size):
+                        layer.update(part_bbox=bbox, part_crop_mode=mode)
+                    layers.append(layer)
+
+                validate_layers(layers)
+                st["layers"] = layers
+                if src_img is not None:
+                    for box in st["recommended_crops"].values():
+                        if compute_crop_box(box, *src_img.size)[2] ** 2 > MAX_PROJECT_PIXELS:
+                            raise InvalidProject("クロップ画像が大きすぎます")
+                    build_bg_and_crops(st)
+                save_state(st)
                 self.send_json({"ok": True, "count": len(layers)})
                 return
 
@@ -2436,6 +3446,72 @@ class Handler(BaseHTTPRequestHandler):
                 if os.path.exists(p):
                     os.remove(p)
                 self.send_json({"ok": True, "id": lid})
+                return
+
+            if path == "/api/ref_8dir/settings":
+                st = load_state()
+                ax = max(5, min(55, int(round(int(body.get("angle_x", st.get("ref8_angle_x", 45))) / 5.0)) * 5))
+                ay = max(5, min(40, int(round(int(body.get("angle_y", st.get("ref8_angle_y", 30))) / 5.0)) * 5))
+                st["ref8_angle_x"] = ax
+                st["ref8_angle_y"] = ay
+                if "crop_scale" in body:
+                    st["ref8_crop_scale"] = max(0.45, min(1.0, float(body["crop_scale"]) / 100.0))
+                save_state(st)
+                if st.get("source_exists") and os.path.isfile(os.path.join(PROJ_DIR, "source.png")):
+                    build_head_decollete_ref(st)
+                self.send_json({
+                    "ok": True,
+                    "angle_x": ax,
+                    "angle_y": ay,
+                    "crop_scale": int(round(float(st.get("ref8_crop_scale", 0.72)) * 100)),
+                })
+                return
+
+            if path == "/api/ref_8dir/clear":
+                dkey = (body.get("dir") or "all").strip()
+                ref8_dir = get_ref8_dir()
+                if dkey == "all":
+                    for key in [d[0] for d in REF8_DIRECTIONS] + ["sheet_3x3"]:
+                        fp = os.path.join(ref8_dir, f"{key}.png")
+                        if os.path.isfile(fp):
+                            os.remove(fp)
+                elif dkey in REF8_DIR_MAP:
+                    fp = os.path.join(ref8_dir, f"{dkey}.png")
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                else:
+                    raise InvalidProject("無効な方向指定です")
+                self.send_json({"ok": True, "dir": dkey})
+                return
+
+            if path == "/api/ref_expr/settings":
+                st = load_state()
+                if "crop_scale" in body:
+                    st["ref_expr_crop_scale"] = max(0.6, min(1.5, float(body["crop_scale"]) / 100.0))
+                save_state(st)
+                if st.get("source_exists") and os.path.isfile(os.path.join(PROJ_DIR, "source.png")):
+                    build_face_expr_ref(st)
+                self.send_json({
+                    "ok": True,
+                    "crop_scale": int(round(float(st.get("ref_expr_crop_scale", 1.0)) * 100)),
+                })
+                return
+
+            if path == "/api/ref_expr/clear":
+                ekey = (body.get("expr") or "all").strip()
+                ref_dir = get_ref_expr_dir()
+                if ekey == "all":
+                    for key in [e[0] for e in REF_EXPRESSIONS] + ["sheet_expr"]:
+                        fp = os.path.join(ref_dir, f"{key}.png")
+                        if os.path.isfile(fp):
+                            os.remove(fp)
+                elif ekey in REF_EXPR_MAP:
+                    fp = os.path.join(ref_dir, f"{ekey}.png")
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                else:
+                    raise InvalidProject("無効な表情指定です")
+                self.send_json({"ok": True, "expr": ekey})
                 return
 
             if path == "/api/decompose_back_hair":
