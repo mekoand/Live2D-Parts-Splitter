@@ -1444,10 +1444,12 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
     plan_img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     gen_cfg = {
         "temperature": temperature,
-        "maxOutputTokens": 65536,
         "responseMimeType": "application/json",
     }
-    if any(k in model.lower() for k in ("neon", "gemini-3", "gemini-4")):
+    model_id = model.lower()
+    if model_id in ("gemini-4-neon", "gemini-4-hydrogen"):
+        gen_cfg["maxOutputTokens"] = 65536
+    if model_id.startswith(("gemini-3", "gemini-4")):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
     payload = {
         "contents": [{
@@ -1462,8 +1464,9 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
     try:
         candidate = request_gemini(api_key, model, payload, timeout=90, attempts=1)
     except GeminiError as e:
-        if "thinkingConfig" in gen_cfg and "HTTP 400" in str(e):
-            del gen_cfg["thinkingConfig"]
+        if "thinkingConfig" in gen_cfg and str(e).endswith("(HTTP 400)"):
+            gen_cfg.pop("thinkingConfig", None)
+            gen_cfg.pop("maxOutputTokens", None)
             candidate = request_gemini(api_key, model, payload, timeout=90, attempts=1)
         else:
             raise
@@ -1477,12 +1480,11 @@ def call_gemini_json(api_key: str, model: str, prompt: str, img: Image.Image, te
     try:
         parsed = json.loads(text)
     except ValueError:
-        print(f"[AI PLAN] JSON parse failed (finishReason={finish_reason}, len={len(text)}): {text[:240]}", flush=True)
+        print(f"[AI PLAN] JSON parse failed (finishReason={finish_reason}, len={len(text)})", flush=True)
         hint = "（出力上限で途中切れ）" if finish_reason == "MAX_TOKENS" else ""
         raise GeminiError(f"Gemini APIから有効な設計データが返されませんでした{hint}") from None
     if not isinstance(parsed, dict):
         raise GeminiError("Gemini APIから有効な設計データが返されませんでした")
-    print(f"[AI PLAN] Done! layers={len(parsed.get('layers_front_to_back', []))}", flush=True)
     return parsed
 
 
@@ -1536,13 +1538,8 @@ def request_gemini(api_key, model, payload, timeout, attempts=1):
                 if not candidate:
                     raise GeminiError("Gemini APIから生成候補が返されませんでした")
                 return candidate
-            api_msg = ""
-            err_obj = data.get("error")
-            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
-                api_msg = err_obj["message"].strip()[:240]
-            print(f"[GEMINI ERR] model={model} HTTP {status}: {api_msg or response.text[:240]}", flush=True)
-            detail = f": {api_msg}" if api_msg else ""
-            error = f"Gemini APIリクエストに失敗しました (HTTP {status}{detail})"
+            print(f"[GEMINI ERR] model={model} HTTP {status}", flush=True)
+            error = f"Gemini APIリクエストに失敗しました (HTTP {status})"
             if status not in (429, 500, 502, 503, 504):
                 raise GeminiError(error)
         if attempt + 1 < attempts:
@@ -2904,7 +2901,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "name": st["project_name"], "id": st["project_id"]})
                 return
 
-            body = self.read_json_body()
+            try:
+                body = self.read_json_body()
+            except ValueError:
+                if path != "/api/import_plan_json":
+                    raise
+                raise InvalidProject("リクエストのJSONが無効です") from None
             if path in ("/api/generate_part", "/api/split_part", "/api/clear_part_image", "/api/upload_part_image", "/api/decompose_back_hair"):
                 if not valid_image_id(body.get("id")):
                     raise InvalidProject("レイヤーIDが無効です")
@@ -3258,6 +3260,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/import_plan_json":
+                if not isinstance(body, dict):
+                    raise InvalidProject("リクエストのJSONはオブジェクトである必要があります")
                 raw_text = body.get("json_text", "")
                 if isinstance(body.get("plan"), dict):
                     plan = body["plan"]
@@ -3279,34 +3283,46 @@ class Handler(BaseHTTPRequestHandler):
                 raw_layers = plan.get("layers_front_to_back")
                 if raw_layers is None:
                     raw_layers = plan.get("layers")
-                if not isinstance(raw_layers, list) or len(raw_layers) == 0:
-                    raise InvalidProject("layers_front_to_back（または layers）配列が見つかりません")
+                if not isinstance(raw_layers, list) or not 1 <= len(raw_layers) <= 512:
+                    raise InvalidProject("layers_front_to_back（または layers）に1〜512件のレイヤーが必要です")
+                if not all(isinstance(layer, dict) for layer in raw_layers):
+                    raise InvalidProject("各レイヤーはJSONオブジェクトである必要があります")
 
                 st = load_state()
                 src_path = os.path.join(PROJ_DIR, "source.png")
-                src_img = Image.open(src_path).convert("RGBA") if os.path.isfile(src_path) else None
-                if isinstance(plan.get("chroma_key_hex"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", plan["chroma_key_hex"]):
-                    st["chroma_key_hex"] = plan["chroma_key_hex"]
-                if isinstance(plan.get("recommended_crops"), dict):
-                    crops = plan["recommended_crops"]
+                src_img = None
+                if os.path.isfile(src_path):
+                    with Image.open(src_path) as source:
+                        src_img = source.convert("RGBA")
+                if "chroma_key_hex" in plan:
+                    chroma = plan["chroma_key_hex"]
+                    if not isinstance(chroma, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", chroma):
+                        raise InvalidProject("背景色が無効です")
+                    st["chroma_key_hex"] = chroma
+                if "recommended_crops" in plan:
+                    validate_crops(plan["recommended_crops"])
+                    crops = dict(plan["recommended_crops"])
                     if src_img is not None:
                         crops = ensure_lower_crop_covers_bottom(crops, src_img)
-                    validate_crops(crops)
                     st["recommended_crops"] = crops
 
                 layers = []
                 seen_ids = set()
                 for idx_l, l in enumerate(raw_layers, 1):
-                    if not isinstance(l, dict):
-                        continue
-                    raw_id = str(l.get("id") or f"{idx_l:03d}_part").strip()
-                    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_id).strip("._-") or f"{idx_l:03d}_part"
-                    base_id = safe_id
+                    raw_id = str(l.get("id") or "").strip()
+                    base_id = re.sub(r"[^\w-]+", "_", raw_id).strip("_-")[:200]
+                    if not valid_image_id(base_id):
+                        base_id = f"{idx_l:03d}_part"
+                    safe_id = base_id
                     n_dup = 2
                     while safe_id.casefold() in seen_ids:
-                        safe_id = f"{base_id}_{n_dup}"
+                        suffix = f"_{n_dup}"
+                        safe_id = base_id[:200 - len(suffix)] + suffix
                         n_dup += 1
                     seen_ids.add(safe_id.casefold())
+                    visible = l.get("visible", True)
+                    if not isinstance(visible, bool):
+                        raise InvalidProject("レイヤーの表示設定が無効です")
                     layer = {
                         "id": safe_id,
                         "name_jp": str(l.get("name_jp") or safe_id),
@@ -3314,8 +3330,8 @@ class Handler(BaseHTTPRequestHandler):
                         "blend_mode": str(l.get("blend_mode") or "normal"),
                         "part_task": str(l.get("part_task") or ""),
                         "inpaint_instruction": str(l.get("inpaint_instruction") or ""),
-                        "visible": bool(l.get("visible", True)),
-                        "opacity": int(l.get("opacity", 255)),
+                        "visible": visible,
+                        "opacity": l.get("opacity", 255),
                     }
                     bbox = l.get("part_bbox")
                     mode = l.get("part_crop_mode")
@@ -3325,9 +3341,12 @@ class Handler(BaseHTTPRequestHandler):
 
                 validate_layers(layers)
                 st["layers"] = layers
-                save_state(st)
                 if src_img is not None:
+                    for box in st["recommended_crops"].values():
+                        if compute_crop_box(box, *src_img.size)[2] ** 2 > MAX_PROJECT_PIXELS:
+                            raise InvalidProject("クロップ画像が大きすぎます")
                     build_bg_and_crops(st)
+                save_state(st)
                 self.send_json({"ok": True, "count": len(layers)})
                 return
 

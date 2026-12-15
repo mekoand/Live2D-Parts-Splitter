@@ -1927,6 +1927,7 @@ async function submitImportPlanJson() {
   }
   try {
     showLoading("設計JSONを検証・適用中...");
+    await layerSave;
     const res = await api("/api/import_plan_json", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1934,9 +1935,11 @@ async function submitImportPlanJson() {
     });
     closeImportPlanModal();
     document.getElementById("importPlanText").value = "";
+    selectedId = null;
     imgVer = Date.now();
     await fetchState();
     setStatus(`設計JSONを適用しました: ${res.count} レイヤーを読み込みました！`);
+    refreshComposite().catch(showPreviewError);
   } catch (e) {
     alert("設計JSON読込エラー:\n" + e.message);
     setStatus("エラー: " + e.message);

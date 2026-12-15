@@ -94,6 +94,7 @@ Changing the angles or framing excludes mismatched images from the grid and from
 ### Import plan JSON from external AI / agents (No API required)
 
 Instead of calling the Gemini API for planning, you can let an external AI agent or web chat AI design the layer plan JSON and import it directly into the studio.
+Applying a plan replaces the layer configuration in the active project.
 
 #### Option 1: Instructing a local AI coding agent (Claude Code / Codex / Gemini CLI, etc.)
 With the repository open, give the agent a prompt like:
