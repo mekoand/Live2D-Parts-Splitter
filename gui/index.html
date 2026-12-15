@@ -699,6 +699,10 @@
           <button class="primary sm" onclick="runAiPlan()">AI自動設計 (40~70層)</button>
           <button class="sm" onclick="loadPreset()">汎用59層プリセット</button>
         </div>
+        <div class="btn-row" data-batch-lock>
+          <button class="sm" onclick="copyPlannerPrompt()" title="AI設計用プロンプトをコピー（外部AIに立ち絵と一緒に貼ってJSONを作れます）">設計プロンプトコピー</button>
+          <button class="sm" onclick="openImportPlanModal()" title="外部AIやエージェントが出力した設計JSONを読み込んで適用します">設計JSON読込</button>
+        </div>
         <div class="btn-row" data-batch-lock style="align-items:center;flex-wrap:wrap;">
           <label for="apiResolution" style="font-size:11px;">API生成サイズ</label>
           <select id="apiResolution" onchange="saveResolution()" style="padding:2px 6px;font-size:11px;">
@@ -890,6 +894,31 @@
       <div class="spinner"></div>
       <div id="loadingMsg" style="font-size:13px;font-weight:600;text-align:center;">処理中...</div>
       <div id="loadingTimer" style="font-size:11px;color:var(--muted);">0秒経過</div>
+    </div>
+  </div>
+
+  <!-- Import Plan JSON Modal -->
+  <div id="importPlanModal" class="modal-backdrop" onclick="if(event.target===this) closeImportPlanModal()">
+    <div class="modal-card" style="width:620px;">
+      <div class="modal-header">
+        <span>設計JSONを読み込む（API不要）</span>
+        <button class="sm" onclick="closeImportPlanModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:11px;color:var(--muted);line-height:1.5;">
+          「設計プロンプトコピー」で外部AI（Gemini / Claude / ChatGPT / AIエージェント等）に作らせた JSON をそのまま貼り付けて適用できます（<code>```json ... ```</code> 付きでもOK）。
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="sm" onclick="document.getElementById('planJsonFile').click()">.json ファイルを選択</button>
+          <input id="planJsonFile" type="file" accept=".json,.txt" style="display:none;" onchange="loadPlanJsonFile(this.files[0]); this.value='';" />
+          <button class="sm" onclick="copyPlannerPrompt()">設計プロンプトをコピー</button>
+        </div>
+        <textarea id="importPlanText" style="min-height:240px;font-family:Consolas,monospace;font-size:11px;" placeholder='{ "chroma_key_hex": "#00FF00", "recommended_crops": {...}, "layers_front_to_back": [...] }'></textarea>
+      </div>
+      <div class="modal-footer">
+        <button onclick="closeImportPlanModal()">キャンセル</button>
+        <button class="primary" onclick="submitImportPlanJson()">このJSONを適用</button>
+      </div>
     </div>
   </div>
 
@@ -1858,6 +1887,61 @@ async function loadPreset() {
     setStatus("汎用高稼働59層プリセットを読み込みました。");
   } catch (e) {
     alert(e.message);
+  }
+}
+
+async function copyPlannerPrompt() {
+  try {
+    const res = await api("/api/planner_prompt");
+    await navigator.clipboard.writeText(res.prompt || "");
+    setStatus("AI設計用プロンプトをコピーしました（外部AIに立ち絵と一緒に貼り付けてJSONを生成できます）");
+  } catch (e) {
+    alert("コピーエラー:\n" + e.message);
+  }
+}
+
+function openImportPlanModal() {
+  document.getElementById("importPlanModal").style.display = "flex";
+  setTimeout(() => document.getElementById("importPlanText").focus(), 30);
+}
+
+function closeImportPlanModal() {
+  document.getElementById("importPlanModal").style.display = "none";
+}
+
+function loadPlanJsonFile(file) {
+  if (!file) return;
+  const fr = new FileReader();
+  fr.onload = () => {
+    document.getElementById("importPlanText").value = String(fr.result || "");
+    setStatus(`JSONファイル「${file.name}」を読み込みました。「このJSONを適用」を押してください。`);
+  };
+  fr.readAsText(file, "utf-8");
+}
+
+async function submitImportPlanJson() {
+  const jsonText = document.getElementById("importPlanText").value.trim();
+  if (!jsonText) {
+    alert("設計JSONを貼り付けるか、.jsonファイルを選択してください。");
+    return;
+  }
+  try {
+    showLoading("設計JSONを検証・適用中...");
+    const res = await api("/api/import_plan_json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ json_text: jsonText }),
+    });
+    closeImportPlanModal();
+    document.getElementById("importPlanText").value = "";
+    imgVer = Date.now();
+    await fetchState();
+    setStatus(`設計JSONを適用しました: ${res.count} レイヤーを読み込みました！`);
+  } catch (e) {
+    alert("設計JSON読込エラー:\n" + e.message);
+    setStatus("エラー: " + e.message);
+  } finally {
+    hideLoading();
   }
 }
 

@@ -13,9 +13,10 @@ A local Web GUI tool and prompt guide powered by the Gemini API (`gemini-4-neon`
   - Project manager modal with source thumbnails, resolution, generation progress, and last-updated timestamps, plus portable `.l2dproj.zip` export/import with reference images
 - **A-Pose Conversion**
   - Converts posed character illustrations into a clean front-facing Live2D rigging A-pose while preserving art style, expression, and outfit details (includes automatic backup & restore of the original pose, plus prompt copy)
-- **AI Auto-Planning (`gemini-4-neon`) & Universal 59-Layer Preset**
+- **AI Auto-Planning (`gemini-4-neon`), Universal 59-Layer Preset & Plan JSON Import**
   - Automatically designs a 40–70 layer high-articulation Live2D plan (front/back splits, fine eye/mouth/hair separation including eyelid creases, lower lashes, split pupil/iris, upper/lower lips & teeth, tongue, top crown/parting hair, Add-blend hair highlights, ahoge, split L/R articulated arms, legs, boots, chest/waist, Multiply cast shadows, and X-rotation wrap-around parts)
   - Also includes a one-click 59-layer universal high-articulation preset, manual layer creation and deletion, [drag-and-drop layer reordering](#reorder-layers), and a bangs-removed reference back-hair generator to prevent front bangs bleed
+  - Supports API-free **[Copy Planner Prompt & Import Plan JSON](#import-plan-json-from-external-ai--agents-no-api-required)** so external AI chats or coding agents can generate the layer plan directly
 - **High-Res Smart Generation (`gemini-nano-banana-3`)**
   - Set the **API generation size** (Auto / 1K / 2K / 4K / 8K) independently from the **PSD output size** (Original / 2K / 4K / 8K). Each layer can override the API size. Auto goes up to 4K
   - Normal layers generated with Nano Banana 3 use transparent PNGs. Turn off **Transparent PNG** (透過PNG) to switch to chroma key
@@ -89,6 +90,27 @@ Click **Stop** (停止) to stop new requests and let requests already sent finis
 3. Download a PNG sheet or a ZIP with the individual PNGs from either tab. Use **Orbit GIF Preview** (回転GIFプレビュー) on the head tab to toggle guides and save the GIF.
 
 Changing the angles or framing excludes mismatched images from the grid and from PSD, sheet, and GIF output. Returning to the earlier settings shows the previous images again until they are regenerated. Project ZIPs carry the reference images with the project.
+
+### Import plan JSON from external AI / agents (No API required)
+
+Instead of calling the Gemini API for planning, you can let an external AI agent or web chat AI design the layer plan JSON and import it directly into the studio.
+
+#### Option 1: Instructing a local AI coding agent (Claude Code / Codex / Gemini CLI, etc.)
+With the repository open, give the agent a prompt like:
+
+```text
+Inspect gui_project/source.png and create a high-articulation Live2D parts separation plan JSON following PLANNER_PROMPT in gui_server.py (layers_front_to_back, recommended_crops, chroma_key_hex).
+
+Save the JSON as plan.json (or if the local server is running at http://127.0.0.1:8765, POST it directly to /api/import_plan_json as {"plan": ...}).
+```
+
+- Once `plan.json` is saved, click **Import Plan JSON** (設計JSON読込) → **Select .json file** → **Apply** in the left panel.
+- If the local server is running, the agent can also `POST http://127.0.0.1:8765/api/import_plan_json` directly to apply the plan automatically.
+
+#### Option 2: Using a web chat AI (Gemini / Claude / ChatGPT in browser)
+1. Click **Copy Planner Prompt** (設計プロンプトコピー) in the left panel to copy the latest `PLANNER_PROMPT`.
+2. Attach your character illustration in the web chat, paste the prompt, and generate the JSON.
+3. Copy the output JSON, open **Import Plan JSON** (設計JSON読込), paste it (markdown ` ```json ... ``` ` code fences are stripped automatically), and click **Apply** — crops are validated, bottom-clamped, and rebuilt automatically.
 
 ## File Structure
 - `gui_server.py` — Local HTTP server, Gemini REST API integration, project management, and crop engine
